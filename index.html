@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Дальнобойщик</title>
+<style>
+  body { margin:0; background:#222; display:flex; flex-direction:column; align-items:center; }
+  canvas { margin-top:10px; border:3px solid #555; width:100%; max-width:600px; height:auto; }
+  #pad { display:flex; justify-content:space-between; width:100%; max-width:600px; padding:12px; box-sizing:border-box; }
+  .btn { width:70px; height:70px; font-size:30px; border-radius:12px; border:none; background:#444; color:#fff; margin:0 4px; touch-action:none; user-select:none; }
+  .btn:active { background:#c62828; }
+  #mute { margin-top:8px; padding:10px 24px; font-size:18px; border-radius:10px; border:none; background:#444; color:#fff; }
+</style>
+</head>
+<body>
+<canvas id="game" width="600" height="800"></canvas>
+<div id="pad">
+  <div>
+    <button class="btn" id="bLeft">◀</button>
+    <button class="btn" id="bRight">▶</button>
+  </div>
+  <div>
+    <button class="btn" id="bDown">⬇</button>
+    <button class="btn" id="bUp">⬆</button>
+  </div>
+</div>
+<button id="mute" onclick="toggleMute()">🔊 Звук: вкл</button>
+<script>
+const cv = document.getElementById('game'), ctx = cv.getContext('2d');
+const W = 600, H = 800;
+
+// Состояние игры
+let money = 0, fuel = 100, distance = 0, gameOver = false;
+let speed = 0;
+const maxSpeed = 12;
+let truckX = W/2 - 20;
+const truckY = H - 140;
+
+let cars = [];
+let fuelCans = [];
+let decor = [];
+let roadX = 60;
+const roadW = W - 120;
+
+function newCar() {
+  // Спавн ТОЛЬКО если в полосе нет ни одной машины в верхней зоне —
+  // раньше зона была слишком узкой, и новый бампер втыкался в хвост предыдущей машины
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const x = roadX + 20 + Math.random()*(roadW-100);
+    let occupied = false;
+    for (const c of cars) {
+      if (Math.abs(c.x - x) < 70 && c.y < 260) { occupied = true; break; }
+    }
+    if (!occupied) {
+      return { x, y: -160, w: 60, h: 100,
+               color: ['red','blue','yellow','orange','white'][Math.floor(Math.random()*5)] };
+    }
+  }
+  return null;
+}
+
+function newFuel() {
+  return { x: roadX + 30 + Math.random()*(roadW-60), y: -40 };
+}
+
+// Декорация: дерево, куст или боковая дорога
+function newDecor() {
+  const type = Math.random() < 0.12 ? 'road' : (Math.random() < 0.55 ? 'tree' : 'bush');
+  const left = Math.random() < 0.5;
+  const x = left ? Math.random()*(roadX - 60) : roadX + roadW + 10 + Math.random()*(roadX - 70);
+  return { type, x: Math.max(5, x), y: -80, left, size: 20 + Math.random()*20 };
+}
+
+function reset() {
+  money = 0; fuel = 100; distance = 0; gameOver = false; speed = 0;
+  truckX = W/2 - 20; cars = []; fuelCans = []; decor = [];
+  for (let i = 0; i < 14; i++) {
+    const d = newDecor();
+    d.y = Math.random() * H;
+    decor.push(d);
+  }
+}
+
+// ===== УПРАВЛЕНИЕ (каждый палец — отдельно) =====
+const keys = {};
+const activePointers = new Map();
+
+window.addEventListener('keydown', e => keys[e.key] = true);
+window.addEventListener('keyup',   e => keys[e.key] = false);
+
+function press(btn, key) {
+  btn.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    activePointers.set(e.pointerId, key);
+    keys[key] = true;
+    if (gameOver) reset();
+  });
+}
+
+press(document.getElementById('bLeft'),  'ArrowLeft');
+press(document.getElementById('bRight'), 'ArrowRight');
+press(document.getElementById('bUp'),    'ArrowUp');
+press(document.getElementById('bDown'),  'ArrowDown');
+
+function pointerEnd(e) {
+  const key = activePointers.get(e.pointerId);
+  if (key === undefined) return;
+  activePointers.delete(e.pointerId);
+  let stillHeld = false;
+  for (const k of activePointers.values()) if (k === key) stillHeld = true;
+  keys[key] = stillHeld;
+}
+window.addEventListener('pointerup', pointerEnd);
+window.addEventListener('pointercancel', pointerEnd);
+
+// ===== ЗВУК МОТОРА =====
+let audioCtx = null, engineOsc = null, engineOsc2 = null, engineGain = null;
+let soundOn = true;
+let lastSoundUpdate = 0;
+
+function initAudio() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+    engineOsc = audioCtx.createOscillator();
+    engineOsc.type = 'triangle';
+    engineOsc.frequency.value = 70;
+
+    engineOsc2 = audioCtx.createOscillator();
+    engineOsc2.type = 'triangle';
+    engineOsc2.frequency.value = 140;
+
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 800;
+    filter.Q.value = 0.5;
+
+    engineGain = audioCtx.createGain();
+    engineGain.gain.value = 0;
+
+    const osc2Gain = audioCtx.createGain();
+    osc2Gain.gain.value = 0.25;
+
+    const compressor = audioCtx.createDynamicsCompressor();
+    compressor.threshold.value = -24;
+    compressor.knee.value = 30;
+    compressor.ratio.value = 12;
+
+    engineOsc.connect(filter);
+    engineOsc2.connect(osc2Gain);
+    osc2Gain.connect(filter);
+    filter.connect(engineGain);
+    engineGain.connect(compressor);
+    compressor.connect(audioCtx.destination);
+
+    engineOsc.start();
+    engineOsc2.start();
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return true;
+}
+
+window.addEventListener('pointerdown', initAudio);
+window.addEventListener('keydown', initAudio);
+
+function updateEngineSound() {
+  if (!audioCtx || !engineGain) return;
+  const now = performance.now();
+  if (now - lastSoundUpdate < 125) return;
+  lastSoundUpdate = now;
+
+  const t = audioCtx.currentTime;
+  const baseFreq = 70 + speed * 7;
+  engineOsc.frequency.setTargetAtTime(baseFreq, t, 0.2);
+  engineOsc2.frequency.setTargetAtTime(baseFreq * 2, t, 0.2);
+  const vol = gameOver ? 0.06 : (0.07 + (speed / maxSpeed) * 0.09);
+  engineGain.gain.setTargetAtTime(soundOn ? vol : 0, t, 0.3);
+}
+
+function toggleMute() {
+  initAudio();
+  soundOn = !soundOn;
+  document.getElementById('mute').textContent = soundOn ? '🔊 Звук: вкл' : '🔇 Звук: выкл';
+}
+
+let lastTime = 0;
+function update(dt) {
+  if (gameOver) { updateEngineSound(); return; }
+
+  if (keys['ArrowUp'])    speed = Math.min(maxSpeed, speed + 3.5*dt);
+  else if (keys['ArrowDown']) speed = Math.max(0, speed - 4*dt);
+  else speed = Math.max(0, speed - 1.5*dt);
+
+  if (keys['ArrowLeft'])  truckX -= 250*dt;
+  if (keys['ArrowRight']) truckX += 250*dt;
+  truckX = Math.max(roadX, Math.min(W-60, truckX));
+
+  fuel -= speed * 0.55 * dt;
+  distance += speed * dt * 0.1;
+  money += speed * dt * 0.5;
+
+  if (Math.random() < dt * (0.6 + speed*0.08)) { const c = newCar(); if (c) cars.push(c); }
+  if (Math.random() < dt * 0.25) fuelCans.push(newFuel());
+  if (Math.random() < dt * 1.2) decor.push(newDecor());
+
+  for (const c of cars) c.y += (speed + 1.5) * 60 * dt;
+  cars = cars.filter(c => c.y < H + 150);
+  fuelCans.forEach(f => f.y += speed * 60 * dt);
+  fuelCans = fuelCans.filter(f => f.y < H + 50);
+  decor.forEach(d => d.y += speed * 60 * dt);
+  decor = decor.filter(d => d.y < H + 100);
+
+  for (const c of cars) {
+    if (Math.abs(c.x - truckX) < 55 && Math.abs(c.y - truckY) < 95) gameOver = true;
+  }
+
+  fuelCans = fuelCans.filter(f => {
+    if (Math.abs(f.x - truckX - 20) < 45 && Math.abs(f.y - truckY) < 60) {
+      fuel = Math.min(100, fuel + 30);
+      return false;
+    }
+    return true;
+  });
+
+  if (fuel <= 0) gameOver = true;
+
+  updateEngineSound();
+}
+
+function drawTruck(x, y) {
+  ctx.fillStyle = '#c62828';
+  ctx.fillRect(x, y, 60, 130);
+  ctx.fillStyle = '#8e0000';
+  ctx.fillRect(x + 5, y + 60, 50, 70);
+  ctx.fillStyle = '#1565c0';
+  ctx.fillRect(x + 8, y + 5, 44, 40);
+  ctx.fillStyle = '#222';
+  ctx.fillRect(x - 6, y + 20, 12, 25);
+  ctx.fillRect(x + 54, y + 20, 12, 25);
+  ctx.fillRect(x - 6, y + 95, 12, 30);
+  ctx.fillRect(x + 54, y + 95, 12, 30);
+}
+
+function drawCar(c) {
+  ctx.fillStyle = c.color;
+  ctx.fillRect(c.x, c.y, c.w, c.h);
+  ctx.fillStyle = '#aef';
+  ctx.fillRect(c.x + 8, c.y + c.h - 35, c.w - 16, 20);
+}
+
+function drawDecor(d) {
+  if (d.type === 'tree') {
+    const cx = d.x + d.size/2, cy = d.y;
+    // Тень под деревом — сразу отделяет его от травы
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + d.size*0.55, d.size*0.55, d.size*0.18, 0, 0, Math.PI*2);
+    ctx.fill();
+    // Ствол
+    ctx.fillStyle = '#4e342e';
+    ctx.fillRect(cx - 3, cy, 6, d.size*0.7);
+    // Тёмная хвойная крона — сильно темнее травы
+    ctx.fillStyle = '#1b5e20';
+    ctx.beginPath();
+    ctx.arc(cx, cy, d.size/2, 0, Math.PI*2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx - d.size*0.3, cy + d.size*0.3, d.size*0.35, 0, Math.PI*2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx + d.size*0.3, cy + d.size*0.3, d.size*0.35, 0, Math.PI*2);
+    ctx.fill();
+    // Светлый блик сверху — крона объёмная, не пятно
+    ctx.fillStyle = '#388e3c';
+    ctx.beginPath();
+    ctx.arc(cx - d.size*0.12, cy - d.size*0.15, d.size*0.22, 0, Math.PI*2);
+    ctx.fill();
+  } else if (d.type === 'bush') {
+    // Тень
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.beginPath();
+    ctx.ellipse(d.x + d.size/2, d.y + d.size*0.25, d.size*0.5, d.size*0.14, 0, 0, Math.PI*2);
+    ctx.fill();
+    // Яркий салатовый куст — контрастирует с травой
+    ctx.fillStyle = '#7cb342';
+    ctx.beginPath();
+    ctx.arc(d.x + d.size/3, d.y, d.size/3, 0, Math.PI*2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(d.x + d.size*0.7, d.y, d.size/3.5, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = '#9ccc65';
+    ctx.beginPath();
+    ctx.arc(d.x + d.size*0.3, d.y - d.size*0.1, d.size/5, 0, Math.PI*2);
+    ctx.fill();
+  } else {
+    // Боковая дорога: светлая гравийка с обочинами, заметно светлее поля
+    const startX = d.left ? roadX : roadX + roadW;
+    const endX = d.left ? 0 : W;
+    ctx.strokeStyle = '#8d8d80';
+    ctx.lineWidth = 46;
+    ctx.lineCap = 'butt';
+    ctx.beginPath();
+    ctx.moveTo(startX, d.y + 25);
+    ctx.lineTo(endX, d.y + 85);
+    ctx.stroke();
+    // Края дороги — темные окантовки
+    ctx.strokeStyle = '#5a5a52';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(startX, d.y + 5);
+    ctx.lineTo(endX, d.y + 65);
+    ctx.moveTo(startX, d.y + 45);
+    ctx.lineTo(endX, d.y + 105);
+    ctx.stroke();
+  }
+}
+
+function draw() {
+  ctx.fillStyle = '#4a7d3a'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#3a3a3a'; ctx.fillRect(roadX, 0, roadW, H);
+
+  decor.forEach(drawDecor);
+
+  ctx.fillStyle = '#ffd54f';
+  const offset = (distance * 200) % 80;
+  for (let y = -80 + offset; y < H; y += 80) ctx.fillRect(W/2 - 3, y, 6, 40);
+
+  fuelCans.forEach(f => {
+    ctx.fillStyle = '#43a047';
+    ctx.fillRect(f.x, f.y, 24, 30);
+    ctx.fillStyle = '#fff';
+    ctx.font = '14px Arial';
+    ctx.fillText('⛽', f.x + 4, f.y + 21);
+  });
+
+  cars.forEach(drawCar);
+  drawTruck(truckX, truckY);
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px Arial';
+  ctx.fillText('Деньги: ' + Math.floor(money) + ' ₽', 15, 35);
+  ctx.fillText('Путь: ' + Math.floor(distance) + ' км', 15, 65);
+  ctx.fillStyle = fuel < 25 ? '#ff5252' : '#fff';
+  ctx.fillText('Топливо: ' + Math.max(0, Math.floor(fuel)) + '%', 15, 95);
+  ctx.fillStyle = '#fff';
+  ctx.fillText('Скорость: ' + Math.round(speed*7) + ' км/ч', 15, 125);
+
+  if (gameOver) {
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 40px Arial';
+    ctx.fillText(fuel <= 0 ? 'Топливо кончилось!' : 'Авария!', W/2 - 150, H/2 - 20);
+    ctx.font = '24px Arial';
+    ctx.fillText('Заработано: ' + Math.floor(money) + ' ₽', W/2 - 100, H/2 + 30);
+    ctx.fillText('Нажми ⬆ или тапни по экрану', W/2 - 190, H/2 + 80);
+  }
+}
+
+cv.addEventListener('pointerdown', () => { if (gameOver) reset(); });
+
+function loop(t) {
+  const dt = Math.min(0.033, (t - lastTime) / 1000 || 0.016);
+  lastTime = t;
+  if (keys[' '] && gameOver) reset();
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

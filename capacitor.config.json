@@ -1,5 +1,5 @@
 {
   "appId": "com.dalnoboyschik.game",
   "appName": "Дальнобойщик",
-  "webDir": "www"
+  "webDir": "."
 }

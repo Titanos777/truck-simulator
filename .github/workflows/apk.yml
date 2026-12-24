@@ -19,18 +19,13 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Установка Capacitor
+      - name: Установка зависимостей
         run: npm install
 
-      - name: Копирование игры в папку www
-        run: |
-          mkdir -p www
-          rsync -a --exclude '.git' --exclude '.github' --exclude 'android' --exclude 'www' --exclude 'node_modules' ./ www/
-
-      - name: Добавление Android-платформы
-        run: |
-          if [ ! -d "android" ]; then npx cap add android; fi
-          npx cap sync android
+      # ВАЖНО: Мы убрали шаг копирования файлов, так как webDir = "."
+      
+      - name: Синхронизация Capacitor
+        run: npx cap sync android
 
       - name: Сборка APK
         run: |
